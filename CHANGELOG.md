@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/kantord/synctato/compare/v0.1.14...v0.1.15) - 2026-12-10
+
+### Fixed
+
+- *(deps)* pin all deps to newest non-yanked releases at least 3 days old ([#27](https://github.com/kantord/synctato/pull/27))
+- *(deps)* update patch updates ([#24](https://github.com/kantord/synctato/pull/24))
+
+### Other
+
+- *(deps)* update swatinem/rust-cache action to v2.9.3 ([#25](https://github.com/kantord/synctato/pull/25))
+
 ## [0.1.14](https://github.com/kantord/synctato/compare/v0.1.13...v0.1.14) - 2026-09-05
 
 ### Fixed
