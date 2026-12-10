@@ -16,13 +16,44 @@ pub(crate) fn git_output(args: &[&str]) -> anyhow::Result<std::process::Output> 
         .context("failed to run git")
 }
 
+/// Fetch from origin, dropping tracking refs for branches deleted on the remote.
 pub(crate) fn fetch(path: &Path) -> anyhow::Result<()> {
-    let output = git_output(&["-C", &path.to_string_lossy(), "fetch", "origin"])?;
+    let output = git_output(&["-C", &path.to_string_lossy(), "fetch", "--prune", "origin"])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("git fetch failed: {}", stderr.trim());
     }
     Ok(())
+}
+
+/// Ask the remote which branch its HEAD names. `None` when it does not say
+/// (an empty remote, or a detached HEAD).
+pub(crate) fn remote_default_branch(path: &Path) -> anyhow::Result<Option<String>> {
+    let output = git_output(&[
+        "-C",
+        &path.to_string_lossy(),
+        "ls-remote",
+        "--symref",
+        "origin",
+        "HEAD",
+    ])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git ls-remote failed: {}", stderr.trim());
+    }
+    Ok(parse_symref_head(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Find the branch in the output of `git ls-remote --symref <remote> HEAD`,
+/// whose first line is `ref: refs/heads/<name>\tHEAD`.
+fn parse_symref_head(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+        (name == "HEAD")
+            .then(|| target.strip_prefix("refs/heads/"))
+            .flatten()
+            .map(str::to_string)
+    })
 }
 
 pub(crate) fn push(path: &Path) -> anyhow::Result<()> {
@@ -57,6 +88,7 @@ pub(crate) fn git_passthrough(path: &Path, args: &[String]) -> anyhow::Result<()
 mod tests {
     use super::*;
     use git2::Repository;
+    use rstest::rstest;
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -64,6 +96,18 @@ mod tests {
         let mut opts = git2::RepositoryInitOptions::new();
         opts.initial_head("main");
         Repository::init_opts(path, &opts).unwrap()
+    }
+
+    #[rstest]
+    #[case::branch("ref: refs/heads/main\tHEAD\n0123abc\tHEAD\n", Some("main"))]
+    #[case::branch_with_slash(
+        "ref: refs/heads/team/data\tHEAD\n0123abc\tHEAD\n",
+        Some("team/data")
+    )]
+    #[case::detached_head("0123abc\tHEAD\n", None)]
+    #[case::empty_remote("", None)]
+    fn test_parse_symref_head(#[case] stdout: &str, #[case] expected: Option<&str>) {
+        assert_eq!(parse_symref_head(stdout).as_deref(), expected);
     }
 
     #[test]

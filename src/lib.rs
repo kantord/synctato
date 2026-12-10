@@ -1,5 +1,7 @@
 #[doc(hidden)]
 pub mod git;
+#[cfg(test)]
+mod sync_tests;
 
 use std::collections::HashMap;
 use std::fs;
@@ -39,7 +41,6 @@ pub enum SyncEvent<'a> {
 }
 
 pub enum SyncResult {
-    NoGitRepo,
     NoRemote,
     AlreadyUpToDate,
     Synced,
@@ -67,7 +68,15 @@ impl<S: Schema> Store<S> {
 
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let schema = S::load(path)?;
-        Ok(Self::new(schema, path.to_path_buf()))
+        let store = Self::new(schema, path.to_path_buf());
+        // Lock only when the repo still has to be set up, so that opening an
+        // existing store never waits for a running sync. Under the lock the repo
+        // is checked again: the loser of a race opens what the winner made.
+        if git::needs_init(path)? {
+            let _lock = store.lock()?;
+            git::open_or_init_repo(path)?;
+        }
+        Ok(store)
     }
 
     pub fn path(&self) -> &Path {
@@ -98,26 +107,23 @@ impl<S: Schema> Store<S> {
         Ok(result)
     }
 
-    /// Git-aware transaction: lock → ensure_clean → reload → run closure → save → auto_commit → unlock.
+    /// Git-aware transaction: lock → open or init repo → ensure_clean → reload → run closure → save → auto_commit → unlock.
     pub fn transact<T>(
         &mut self,
         msg: &str,
         f: impl FnOnce(&mut S::Transaction<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let _lock = self.lock()?;
-        let repo = git::try_open_repo(self.path());
-        if let Some(ref repo) = repo {
-            git::ensure_clean(repo)?;
-        }
+        // Open-or-init: a store built with `Store::new` may not be a repo yet.
+        let repo = git::open_or_init_repo(self.path())?;
+        git::ensure_clean(&repo)?;
         self.schema.reload()?;
         let result = {
             let mut tx = self.schema.begin();
             f(&mut tx)?
         };
         self.schema.save()?;
-        if let Some(ref repo) = repo {
-            git::auto_commit(repo, msg)?;
-        }
+        git::auto_commit(&repo, msg)?;
         Ok(result)
     }
 
@@ -126,7 +132,7 @@ impl<S: Schema> Store<S> {
         git::git_passthrough(self.path(), args)
     }
 
-    /// Sync with git remote (fetch, merge, push).
+    /// Sync with git remote (fetch, adopt the remote's branch name, merge, push).
     ///
     /// The lock is held for the entire operation, including network I/O
     /// (fetch/push). This means a slow or unreachable remote will block
@@ -137,10 +143,7 @@ impl<S: Schema> Store<S> {
     ) -> anyhow::Result<SyncResult> {
         let _lock = self.lock()?;
         let path = self.path().to_path_buf();
-        let repo = match git::try_open_repo(&path) {
-            Some(r) => r,
-            None => return Ok(SyncResult::NoGitRepo),
-        };
+        let repo = git::open_or_init_repo(&path)?;
 
         git::ensure_clean(&repo)?;
 
@@ -148,16 +151,20 @@ impl<S: Schema> Store<S> {
             return Ok(SyncResult::NoRemote);
         }
 
+        on_progress(SyncEvent::Fetching);
+        git::fetch(&path)?;
+        on_progress(SyncEvent::FetchDone);
+
+        // Take the remote's branch name, so the push below lands on the branch
+        // other machines read.
+        git::adopt_remote_branch(&repo, || git::remote_default_branch(&path))?;
+
         if !git::has_remote_branch(&repo) {
             on_progress(SyncEvent::Pushing { first_push: true });
             git::push(&path)?;
             on_progress(SyncEvent::PushDone { first_push: true });
             return Ok(SyncResult::Synced);
         }
-
-        on_progress(SyncEvent::Fetching);
-        git::fetch(&path)?;
-        on_progress(SyncEvent::FetchDone);
 
         if git::is_up_to_date(&repo)? {
             return Ok(SyncResult::AlreadyUpToDate);
