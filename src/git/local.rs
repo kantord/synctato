@@ -5,6 +5,9 @@ use crate::{Row, TableRow, parse_rows};
 use anyhow::{Context, bail};
 use git2::{Repository, RepositoryOpenFlags, Signature};
 
+/// The branch a newly created store starts on.
+const STORE_BRANCH: &str = "main";
+
 /// Open a git repo at exactly `path`, without searching parent directories.
 fn open_exact(path: &Path) -> Result<Repository, git2::Error> {
     Repository::open_ext(
@@ -14,52 +17,86 @@ fn open_exact(path: &Path) -> Result<Repository, git2::Error> {
     )
 }
 
-/// Try to open a git repo at exactly `path`. Returns None if no repo exists there.
-/// Does NOT search parent directories.
-pub(crate) fn try_open_repo(path: &Path) -> Option<Repository> {
-    open_exact(path).ok()
-}
-
 /// Open a git repo at exactly `path`, returning an error if none exists.
 pub fn open_repo(path: &Path) -> anyhow::Result<Repository> {
     open_exact(path).context("failed to open git repository")
 }
 
-#[cfg(test)]
-pub fn open_or_init_repo(path: &Path) -> anyhow::Result<Repository> {
+/// True when HEAD names a branch that has no commit yet.
+fn head_is_unborn(repo: &Repository) -> bool {
+    matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch)
+}
+
+/// Open the repo at exactly `path` if there is one. A "not found" error is
+/// `None`; any other open error is returned.
+fn open_existing(path: &Path) -> anyhow::Result<Option<Repository>> {
     match open_exact(path) {
-        Ok(repo) => Ok(repo),
-        Err(_) => {
-            let repo = Repository::init(path)
-                .with_context(|| format!("failed to init git repo at {}", path.display()))?;
-
-            // Prevent line-ending conversion on JSONL data files (cross-platform compat).
-            let workdir = repo.workdir().context("bare repo not supported")?;
-            let ga_path = workdir.join(".gitattributes");
-            if !ga_path.exists() {
-                std::fs::write(&ga_path, "*.jsonl -text\n")
-                    .context("failed to write .gitattributes")?;
-            }
-            let mut index = repo.index().context("failed to open index")?;
-            index
-                .add_path(Path::new(".gitattributes"))
-                .context("failed to stage .gitattributes")?;
-            index.write().context("failed to write index")?;
-
-            if !is_clean(&repo)? {
-                // auto_commit will stage data files; .gitattributes is already indexed.
-                auto_commit(&repo, "init store")?;
-            } else {
-                // No data files yet — commit just .gitattributes.
-                let tree_oid = index.write_tree().context("failed to write tree")?;
-                let tree = repo.find_tree(tree_oid)?;
-                let sig = signature(&repo)?;
-                repo.commit(Some("HEAD"), &sig, &sig, "init store", &tree, &[])
-                    .context("failed to create initial commit")?;
-            }
-            Ok(repo)
-        }
+        Ok(repo) => Ok(Some(repo)),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e).context("failed to open git repository"),
     }
+}
+
+/// True when [`open_or_init_repo`] has work to do at `path`: there is no repo,
+/// or its first commit is missing. Reads only, so it needs no store lock.
+pub(crate) fn needs_init(path: &Path) -> anyhow::Result<bool> {
+    Ok(open_existing(path)?.is_none_or(|repo| head_is_unborn(&repo)))
+}
+
+/// Open the git repo at exactly `path`, creating it first if there is none.
+///
+/// A new repo starts on `main` whatever the user's `init.defaultBranch` is, so
+/// that every store agrees on the branch name. Data files already in the
+/// directory are committed, which is how a store from before "always a repo"
+/// is migrated.
+///
+/// A repo with no commit yet (an init that died before its first commit, or a
+/// `git init` by hand) gets that first commit too. Its branch name is kept.
+///
+/// The caller must hold the store lock.
+pub(crate) fn open_or_init_repo(path: &Path) -> anyhow::Result<Repository> {
+    let repo = match open_existing(path)? {
+        Some(repo) => repo,
+        None => {
+            let mut opts = git2::RepositoryInitOptions::new();
+            opts.initial_head(STORE_BRANCH);
+            Repository::init_opts(path, &opts)
+                .with_context(|| format!("failed to init git repo at {}", path.display()))?
+        }
+    };
+    if head_is_unborn(&repo) {
+        commit_initial_state(&repo)?;
+    }
+    Ok(repo)
+}
+
+/// Make the first commit of a store repo: `.gitattributes` plus any data files
+/// already in the directory.
+fn commit_initial_state(repo: &Repository) -> anyhow::Result<()> {
+    // Prevent line-ending conversion on JSONL data files (cross-platform compat).
+    let workdir = repo.workdir().context("bare repo not supported")?;
+    let ga_path = workdir.join(".gitattributes");
+    if !ga_path.exists() {
+        std::fs::write(&ga_path, "*.jsonl -text\n").context("failed to write .gitattributes")?;
+    }
+    let mut index = repo.index().context("failed to open index")?;
+    index
+        .add_path(Path::new(".gitattributes"))
+        .context("failed to stage .gitattributes")?;
+    index.write().context("failed to write index")?;
+
+    if !is_clean(repo)? {
+        // auto_commit will stage data files; .gitattributes is already indexed.
+        auto_commit(repo, "init store")?;
+    } else {
+        // No data files yet — commit just .gitattributes.
+        let tree_oid = index.write_tree().context("failed to write tree")?;
+        let sig = signature(repo)?;
+        let tree = repo.find_tree(tree_oid)?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init store", &tree, &[])
+            .context("failed to create initial commit")?;
+    }
+    Ok(())
 }
 
 fn is_data_file(path: &str) -> bool {
@@ -218,6 +255,126 @@ pub(crate) fn has_remote_branch(repo: &Repository) -> bool {
     find_remote_ref(repo).is_some()
 }
 
+/// Decide which branch name the local branch should take to match the remote.
+///
+/// `remote` = branch names under refs/remotes/origin/ (excluding HEAD).
+/// `default` = the remote's default branch, if known.
+/// Returns the branch the local branch should be named, or None to leave it alone.
+fn pick_remote_branch(local: &str, remote: &[String], default: Option<&str>) -> Option<String> {
+    let exists = |name: &str| remote.iter().any(|r| r == name);
+    match remote {
+        [] => None,
+        [only] => Some(only.clone()),
+        _ => [default, Some(local)]
+            .into_iter()
+            .flatten()
+            .find(|name| exists(name))
+            .map(str::to_string),
+    }
+}
+
+const ORIGIN_PREFIX: &str = "refs/remotes/origin/";
+const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
+
+/// The name of the checked-out branch, or None when HEAD is detached or unborn.
+fn current_branch(repo: &Repository) -> Option<String> {
+    let head = repo.head().ok()?;
+    if !head.is_branch() {
+        return None;
+    }
+    head.shorthand().ok().map(str::to_string)
+}
+
+/// Branch names under refs/remotes/origin/, excluding HEAD.
+fn remote_branches(repo: &Repository) -> anyhow::Result<Vec<String>> {
+    let mut refs = repo
+        .references_glob(&format!("{ORIGIN_PREFIX}*"))
+        .context("failed to list remote branches")?;
+    let mut branches = Vec::new();
+    for name in refs.names() {
+        let name = name.context("failed to read remote branch name")?;
+        if name != ORIGIN_HEAD
+            && let Some(branch) = name.strip_prefix(ORIGIN_PREFIX)
+        {
+            branches.push(branch.to_string());
+        }
+    }
+    Ok(branches)
+}
+
+/// The remote default branch cached in refs/remotes/origin/HEAD, if it still
+/// names one of `remote`.
+fn cached_remote_default(repo: &Repository, remote: &[String]) -> Option<String> {
+    let head = repo.find_reference(ORIGIN_HEAD).ok()?;
+    let branch = head.symbolic_target().ok()??.strip_prefix(ORIGIN_PREFIX)?;
+    remote
+        .iter()
+        .any(|r| r == branch)
+        .then(|| branch.to_string())
+}
+
+/// The remote's default branch: from the cache, else from `ask_remote`, whose
+/// answer is cached so that later syncs need no network call.
+fn remote_default(
+    repo: &Repository,
+    remote: &[String],
+    ask_remote: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(cached) = cached_remote_default(repo, remote) {
+        return Ok(Some(cached));
+    }
+    let Some(asked) = ask_remote()? else {
+        return Ok(None);
+    };
+    if !remote.contains(&asked) {
+        return Ok(None);
+    }
+    repo.reference_symbolic(
+        ORIGIN_HEAD,
+        &format!("{ORIGIN_PREFIX}{asked}"),
+        true,
+        "synctato: cache the remote default branch",
+    )
+    .context("failed to cache the remote default branch")?;
+    Ok(Some(asked))
+}
+
+/// Rename the checked-out branch to the one the remote uses, so that a push
+/// lands on the branch other machines read.
+///
+/// `ask_remote` asks the remote for its default branch (a network call). It is
+/// called only when the remote has several branches and the answer is not
+/// cached in `refs/remotes/origin/HEAD`; the answer is then cached there.
+pub(crate) fn adopt_remote_branch(
+    repo: &Repository,
+    ask_remote: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<()> {
+    let Some(local) = current_branch(repo) else {
+        return Ok(());
+    };
+    let remote = remote_branches(repo)?;
+    let default = match remote.len() {
+        0 | 1 => None,
+        _ => remote_default(repo, &remote, ask_remote)?,
+    };
+    let Some(target) = pick_remote_branch(&local, &remote, default.as_deref()) else {
+        return Ok(());
+    };
+    if target == local {
+        return Ok(());
+    }
+    if repo.find_branch(&target, git2::BranchType::Local).is_ok() {
+        bail!(
+            "cannot rename local branch '{local}' to '{target}' to match the remote: \
+             a local branch named '{target}' already exists"
+        );
+    }
+    repo.find_branch(&local, git2::BranchType::Local)
+        .and_then(|mut branch| branch.rename(&target, false))
+        .with_context(|| format!("failed to rename local branch '{local}' to '{target}'"))?;
+    Ok(())
+}
+
 /// Returns true if HEAD and the remote tracking branch point to the same commit.
 pub(crate) fn is_up_to_date(repo: &Repository) -> anyhow::Result<bool> {
     let head = repo
@@ -355,6 +512,7 @@ pub fn read_remote_table<T: TableRow>(
 mod tests {
     use super::*;
     use crate::git::{fetch, push};
+    use rstest::rstest;
     use serde::{Deserialize, Serialize};
     use std::fs;
     use std::process::Command;
@@ -618,6 +776,141 @@ mod tests {
             tree.get_name("feeds").is_some(),
             "table directory should be committed"
         );
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[rstest]
+    #[case::empty_remote("main", &[], None, None)]
+    #[case::only_branch_wins("master", &["main"], None, Some("main"))]
+    #[case::only_branch_is_local("main", &["main"], None, Some("main"))]
+    #[case::several_default_wins("master", &["main", "master"], Some("main"), Some("main"))]
+    #[case::several_unknown_default_falls_back_to_local(
+        "master",
+        &["main", "master"],
+        Some("gone"),
+        Some("master")
+    )]
+    #[case::several_no_default_falls_back_to_local(
+        "master",
+        &["main", "master"],
+        None,
+        Some("master")
+    )]
+    #[case::several_nothing_matches("trunk", &["main", "master"], None, None)]
+    fn test_pick_remote_branch(
+        #[case] local: &str,
+        #[case] remote: &[&str],
+        #[case] default: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let picked = pick_remote_branch(local, &names(remote), default);
+        assert_eq!(picked.as_deref(), expected);
+    }
+
+    /// A repo on `master` with one commit, plus fake tracking refs for `remote`.
+    fn repo_with_tracking_refs(remote: &[&str]) -> (TempDir, Repository) {
+        let dir = TempDir::new().unwrap();
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.initial_head("master");
+        let repo = Repository::init_opts(dir.path(), &opts).unwrap();
+        setup_git_config(&repo);
+        write_data(dir.path(), "feeds", "items_.jsonl", "{\"id\":\"a\"}\n");
+        auto_commit(&repo, "initial").unwrap();
+        let oid = repo.head().unwrap().target().unwrap();
+        for name in remote {
+            repo.reference(&format!("refs/remotes/origin/{name}"), oid, false, "test")
+                .unwrap();
+        }
+        (dir, repo)
+    }
+
+    fn head_branch(repo: &Repository) -> String {
+        repo.head().unwrap().shorthand().unwrap().to_string()
+    }
+
+    fn never_asked() -> anyhow::Result<Option<String>> {
+        panic!("the remote should not be asked for its default branch");
+    }
+
+    #[test]
+    fn test_adopt_renames_to_the_only_remote_branch_without_asking() {
+        let (_dir, repo) = repo_with_tracking_refs(&["trunk"]);
+        adopt_remote_branch(&repo, never_asked).unwrap();
+        assert_eq!(head_branch(&repo), "trunk");
+    }
+
+    #[test]
+    fn test_adopt_asks_the_remote_once_then_uses_the_cache() {
+        let (_dir, repo) = repo_with_tracking_refs(&["main", "master"]);
+        let mut asked = 0;
+        adopt_remote_branch(&repo, || {
+            asked += 1;
+            Ok(Some("main".to_string()))
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+        assert_eq!(head_branch(&repo), "main");
+        let cached = repo.find_reference("refs/remotes/origin/HEAD").unwrap();
+        assert_eq!(
+            cached.symbolic_target().unwrap(),
+            Some("refs/remotes/origin/main")
+        );
+
+        // Back on master: the cached default is used, with no second question.
+        repo.find_branch("main", git2::BranchType::Local)
+            .unwrap()
+            .rename("master", false)
+            .unwrap();
+        adopt_remote_branch(&repo, never_asked).unwrap();
+        assert_eq!(head_branch(&repo), "main");
+    }
+
+    #[test]
+    fn test_adopt_ignores_a_cached_default_that_no_longer_exists() {
+        let (_dir, repo) = repo_with_tracking_refs(&["main", "master"]);
+        repo.reference_symbolic(
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone",
+            true,
+            "test",
+        )
+        .unwrap();
+        adopt_remote_branch(&repo, || Ok(Some("main".to_string()))).unwrap();
+        assert_eq!(head_branch(&repo), "main");
+    }
+
+    #[test]
+    fn test_adopt_skips_detached_head() {
+        let (_dir, repo) = repo_with_tracking_refs(&["main"]);
+        let oid = repo.head().unwrap().target().unwrap();
+        repo.set_head_detached(oid).unwrap();
+        adopt_remote_branch(&repo, never_asked).unwrap();
+        assert!(repo.head_detached().unwrap());
+        assert!(repo.find_branch("master", git2::BranchType::Local).is_ok());
+        assert!(repo.find_branch("main", git2::BranchType::Local).is_err());
+    }
+
+    #[test]
+    fn test_adopt_skips_unborn_head() {
+        let (_dir, source) = repo_with_tracking_refs(&[]);
+        let commit = source.head().unwrap().peel_to_commit().unwrap();
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        // Copy one commit over so a tracking ref has something to point at.
+        let tree_oid = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let sig = commit.author();
+        let oid = repo.commit(None, &sig, &sig, "remote", &tree, &[]).unwrap();
+        repo.reference("refs/remotes/origin/trunk", oid, false, "test")
+            .unwrap();
+
+        adopt_remote_branch(&repo, never_asked).unwrap();
+
+        assert!(repo.head().is_err(), "HEAD should still be unborn");
+        assert!(repo.find_branch("trunk", git2::BranchType::Local).is_err());
     }
 
     #[test]
