@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.16](https://github.com/kantord/synctato/compare/v0.1.15...v0.1.16) - 2026-12-11
+
+### Added
+
+- always init a git repo ([#28](https://github.com/kantord/synctato/pull/28))
+
 ## [0.1.15](https://github.com/kantord/synctato/compare/v0.1.14...v0.1.15) - 2026-12-10
 
 ### Fixed
